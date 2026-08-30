@@ -20,6 +20,17 @@ const UA =
     : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 const CACHE_FILE = join(process.cwd(), ".session-cache.json");
 const BOOTSTRAP_COOLDOWN_MS = 60_000;
+// Every fetch below MUST carry this. Neither Bun's fetch nor the browser's has
+// a default timeout, and a connect timeout does not cover a socket that opens
+// and then goes silent — which is exactly what DBD's Incapsula edge does.
+// Observed 2026-08-30: both workers of a concurrency-2 pool sat on ESTABLISHED
+// sockets at ~0% CPU and printed not one progress line, four phases in a row,
+// until the 900s stall guard killed each run — a full day harvesting zero rows.
+// A parked worker is invisible: `ps` shows it running and the log shows nothing.
+// 30s is far above a healthy response and far below the guard, so a wedged
+// request becomes an ordinary error that the callers' existing retry, global
+// cool-off and error-rate abort already handle.
+const API_TIMEOUT_MS = Number(process.env.DBD_API_TIMEOUT_MS ?? "30000");
 let lastBootstrapFailureTime = 0;
 
 interface SessionState {
@@ -138,10 +149,22 @@ async function bootstrap(): Promise<SessionState> {
     let idToken = "";
     let lastStatus = 0;
     for (let attempt = 1; attempt <= 4; attempt++) {
-      const refresh = await page.evaluate(async () => {
-        const r = await fetch("/api/refresh", { method: "POST", credentials: "include" });
-        return { status: r.status, body: await r.text() };
-      });
+      // Bounded in-page too: page.evaluate has no timeout of its own, and a
+      // hang here is the worst case — every caller shares one bootstrapInflight
+      // promise, so a single stuck handshake parks the whole pool, not one worker.
+      const refresh = await page.evaluate(async (ms) => {
+        try {
+          const r = await fetch("/api/refresh", {
+            method: "POST",
+            credentials: "include",
+            signal: AbortSignal.timeout(ms),
+          });
+          return { status: r.status, body: await r.text() };
+        } catch {
+          // Report as a non-200 so the existing settle-and-retry loop handles it.
+          return { status: 0, body: "" };
+        }
+      }, API_TIMEOUT_MS);
       lastStatus = refresh.status;
       if (refresh.status === 200) {
         idToken = JSON.parse(refresh.body).idToken;
@@ -188,6 +211,7 @@ async function refreshToken(): Promise<void> {
   const r = await fetch(BASE_URL + "/api/refresh", {
     method: "POST",
     headers: baseHeaders(state.cookieHeader, state.idToken),
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
   });
   if (r.status !== 200) {
     state = null;
@@ -271,6 +295,7 @@ async function doApi<T>(path: string, method: string, body: unknown, retry = tru
     method,
     headers: baseHeaders(s.cookieHeader, s.idToken),
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
   });
 
   if (res.status === 401 || res.status === 403) {
